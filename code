@@ -1,0 +1,299 @@
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+// ------------------- Pins -------------------
+#define BUZZER_PIN 13
+#define BUTTON_PIN 8
+
+// LCD I2C address (لو مفيش كلام ظهر جرب 0x3F)
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// ------------------- وقت البداية -------------------
+// عدّل الساعة هنا (بنظام 24 ساعة: 4 = 4 صباحاً | 16 = 4 عصراً)
+int startHour   = 4;
+int startMinute = 0;
+int startSecond = 0;
+
+// أول دواء يرن بعد كام ثانية من التشغيل (خليها 0 لو عايزه يرن فوراً)
+const int FIRST_MED_DELAY_SEC = 5;
+
+// متغيرات الساعة
+int currentHour   = 0
+int currentMinute = 0;
+int currentSecond = 0;
+unsigned long lastTick = 0;
+unsigned long scheduleStartMillis = 0;
+
+// ------------------- Medicines -------------------
+struct Medicine {
+  const char* name;
+  const char* dose;
+  bool isTriggered;
+  bool isTaken;
+};
+
+const int MED_COUNT = 4;
+
+// ليد لكل دواء: Aspirin=2, Metformin=3, Atorvastatin=4, Lisinopril=5
+const int LED_PINS[MED_COUNT] = {2, 3, 4, 5};
+
+Medicine medList[MED_COUNT] = {
+  {"Aspirin",      "1 Tab", false, false},
+  {"Metformin",    "500mg", false, false},
+  {"Atorvastatin", "20mg",  false, false},
+  {"Lisinopril",   "10mg",  false, false}
+};
+
+int activeMed = -1;               // الدواء اللي بيرن حالياً (-1 = مفيش)
+bool scheduleStarted = false;     // هل أول دواء رن؟
+bool waitingNextMed = false;      // انتظار 10 ثواني قبل الدواء التالي
+unsigned long waitStartMillis = 0;
+
+// متغيرات البازر والشاشة بدون تعطيل الكود
+unsigned long lastBeepToggle = 0;
+bool buzzerState = false;
+bool alarmScreenDrawn = false;
+int lastShownSecond = -1;
+
+// ------------------- Setup -------------------
+void setup() {
+  Serial.begin(9600);
+  Serial.setTimeout(50);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  for (int i = 0; i < MED_COUNT; i++) {
+    pinMode(LED_PINS[i], OUTPUT);
+    digitalWrite(LED_PINS[i], LOW);
+  }
+
+  // ضبط الساعة على وقت البداية
+  currentHour   = startHour;
+  currentMinute = startMinute;
+  currentSecond = startSecond;
+
+  Wire.begin();
+  lcd.init();
+  lcd.backlight();
+
+  lcd.setCursor(0, 0);
+  lcd.print("Smart Med Box");
+  lcd.setCursor(0, 1);
+  lcd.print("Starting...");
+  delay(1500);
+  lcd.clear();
+
+  Serial.println("Smart Med Box Ready!");
+  Serial.println("To set time, type hour (e.g. 4 or 16:30) and press Enter:");
+
+  lastTick = millis();
+  scheduleStartMillis = millis();
+}
+
+// ------------------- التأكد أن النص أرقام فقط -------------------
+bool isDigitsOnly(const String& s) {
+  if (s.length() == 0) return false;
+  for (unsigned int i = 0; i < s.length(); i++) {
+    if (!isDigit(s[i])) return false;
+  }
+  return true;
+}
+
+// ------------------- استقبال وقت جديد من الـ Serial Monitor -------------------
+void checkSerialTimeInput() {
+  if (!Serial.available()) return;
+
+  String input = Serial.readStringUntil('\n');
+  input.trim();
+  if (input.length() == 0) return;
+
+  int h = -1;
+  int m = 0;
+  int colonIndex = input.indexOf(':');
+
+  if (colonIndex == -1) {
+    if (!isDigitsOnly(input)) return;
+    h = input.toInt();
+  } else {
+    String hStr = input.substring(0, colonIndex);
+    String mStr = input.substring(colonIndex + 1);
+    if (!isDigitsOnly(hStr) || !isDigitsOnly(mStr)) return;
+    h = hStr.toInt();
+    m = mStr.toInt();
+  }
+
+  if (h >= 0 && h < 24 && m >= 0 && m < 60) {
+    currentHour = h;
+    currentMinute = m;
+    currentSecond = 0;
+    lastTick = millis();
+    scheduleStartMillis = millis();
+
+    // تصفير المنبه والليدات لبدء الجدول من الوقت الجديد
+    activeMed = -1;
+    scheduleStarted = false;
+    waitingNextMed = false;
+    alarmScreenDrawn = false;
+    lastShownSecond = -1;
+    buzzerState = false;
+    digitalWrite(BUZZER_PIN, LOW);
+
+    for (int i = 0; i < MED_COUNT; i++) {
+      medList[i].isTriggered = false;
+      medList[i].isTaken = false;
+      digitalWrite(LED_PINS[i], LOW);
+    }
+
+    lcd.clear();
+    Serial.print("Time updated to: ");
+    Serial.print(currentHour);
+    Serial.print(":");
+    if (currentMinute < 10) Serial.print("0");
+    Serial.println(currentMinute);
+  }
+}
+
+// ------------------- Clock -------------------
+void updateClock() {
+  while (millis() - lastTick >= 1000) {
+    lastTick += 1000;
+    currentSecond++;
+    if (currentSecond >= 60) {
+      currentSecond = 0;
+      currentMinute++;
+      if (currentMinute >= 60) {
+        currentMinute = 0;
+        currentHour++;
+        if (currentHour >= 24) currentHour = 0;
+      }
+    }
+  }
+}
+
+// ------------------- Main loop -------------------
+void loop() {
+  checkSerialTimeInput();
+  updateClock();
+
+  // 1. تشغيل أول دواء بعد FIRST_MED_DELAY_SEC ثانية من بداية العد
+  if (!scheduleStarted && (millis() - scheduleStartMillis >= (unsigned long)FIRST_MED_DELAY_SEC * 1000UL)) {
+    scheduleStarted = true;
+    activeMed = 0;
+    medList[0].isTriggered = true;
+    alarmScreenDrawn = false;
+  }
+
+  // 2. الدواء التالي بعد 10 ثواني من الضغط على الزرار
+  if (waitingNextMed && (millis() - waitStartMillis >= 10000UL)) {
+    waitingNextMed = false;
+    for (int i = 1; i < MED_COUNT; i++) {
+      if (!medList[i].isTriggered) {
+        activeMed = i;
+        medList[i].isTriggered = true;
+        alarmScreenDrawn = false;
+        break;
+      }
+    }
+  }
+
+  // 3. عرض المنبه أو الساعة
+  if (activeMed != -1) {
+    handleAlarm(activeMed);
+  } else {
+    displayClock();
+  }
+}
+
+// ------------------- Alarm -------------------
+void handleAlarm(int index) {
+  if (!alarmScreenDrawn) {
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print(medList[index].name);
+    lcd.setCursor(0, 1);
+    lcd.print("Dose: ");
+    lcd.print(medList[index].dose);
+    digitalWrite(LED_PINS[index], HIGH);
+    alarmScreenDrawn = true;
+  }
+
+  // صوت صفارة متقطع بدون تعطيل قراءة الزرار
+  if (millis() - lastBeepToggle >= 100) {
+    lastBeepToggle = millis();
+    buzzerState = !buzzerState;
+    digitalWrite(BUZZER_PIN, buzzerState ? HIGH : LOW);
+  }
+
+  // الضغط على الزرار لإيقاف البازر
+  if (digitalRead(BUTTON_PIN) == LOW) {
+    delay(50); // debounce
+    if (digitalRead(BUTTON_PIN) == LOW) {
+      buzzerState = false;
+      digitalWrite(BUZZER_PIN, LOW);
+      digitalWrite(LED_PINS[index], LOW);
+
+      // صفارة تأكيد قصيرة
+      digitalWrite(BUZZER_PIN, HIGH);
+      delay(150);
+      digitalWrite(BUZZER_PIN, LOW);
+
+      // طباعة الجملة بالعربي على الـ Serial Monitor
+      Serial.println("عظيم كده انا اقدر ارتاح شوية من الزن");
+
+      // عرض الجملة على شاشة الـ LCD (جزء 1)
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("3azeem keda ana");
+      lcd.setCursor(0, 1);
+      lcd.print("a2dar arta7");
+      delay(2000);
+
+      // عرض باقي الجملة على شاشة الـ LCD (جزء 2)
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("shwaya men");
+      lcd.setCursor(0, 1);
+      lcd.print("el zan! :)");
+      delay(2000);
+
+      lcd.clear();
+
+      medList[index].isTaken = true;
+      activeMed = -1;
+      alarmScreenDrawn = false;
+      lastShownSecond = -1;
+
+      // تجهيز الدواء اللي بعده بعد 10 ثواني
+      if (index < MED_COUNT - 1) {
+        waitingNextMed = true;
+        waitStartMillis = millis();
+      }
+    }
+  }
+}
+
+// ------------------- Clock display -------------------
+void displayClock() {
+  if (currentSecond == lastShownSecond) return;
+  lastShownSecond = currentSecond;
+
+  lcd.setCursor(0, 0);
+  lcd.print("Smart Med Box   ");
+
+  int displayHour = currentHour;
+  const char* ampm = "AM";
+  if (displayHour >= 12) {
+    ampm = "PM";
+    if (displayHour > 12) displayHour -= 12;
+  } else if (displayHour == 0) {
+    displayHour = 12;
+  }
+
+  char timeStr[17];
+  snprintf(timeStr, sizeof(timeStr), "%02d:%02d:%02d %s    ",
+           displayHour, currentMinute, currentSecond, ampm);
+  lcd.setCursor(0, 1);
+  lcd.print(timeStr);
+}
